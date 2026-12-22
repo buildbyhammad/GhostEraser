@@ -1,0 +1,14 @@
+data/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+*.pt
+*.pth
+*.onnx
+*.blob
+.colab_deps_ok
+.pytest_cache/
+Thumbs.db
+.DS_Store

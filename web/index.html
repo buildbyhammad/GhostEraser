@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>GhostEraser - AI Text Remover &amp; Multi-Platform Downloader</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/assets/app.css?v=1">
+</head>
+<body>
+  <header class="ge-header" id="geHeader">
+    <div class="ge-h-left">
+      <a href="/" class="ge-brand" data-nav="eraser">
+        <span class="ge-logo" aria-hidden="true">G</span>
+        <span class="ge-brand-txt">GhostEraser</span>
+        <span class="ge-ver" id="geVer">v0.1.0</span>
+      </a>
+    </div>
+
+    <nav class="ge-nav" aria-label="Primary navigation">
+      <a href="/" class="ge-nav-link on" data-nav="eraser" id="navEraser">
+        <span class="ge-nav-ic" data-ic="eraser"></span>
+        <span>Text Remover</span>
+      </a>
+      <a href="/downloader" class="ge-nav-link" data-nav="downloader" id="navDownloader">
+        <span class="ge-nav-ic" data-ic="download"></span>
+        <span>Downloader</span>
+      </a>
+      <a href="/settings" class="ge-nav-link" data-nav="settings" id="navSettings">
+        <span class="ge-nav-ic" data-ic="settings"></span>
+        <span>Settings</span>
+      </a>
+    </nav>
+
+    <div class="ge-h-right">
+      <span class="ge-hw-pill" id="geHwPill" title="Detected acceleration">Checking...</span>
+    </div>
+  </header>
+
+  <main id="geMain">
+    <section id="view-eraser" class="ge-view"></section>
+    <section id="view-downloader" class="ge-view" hidden></section>
+    <section id="view-settings" class="ge-view" hidden></section>
+  </main>
+
+  <div class="ge-toasts" id="geToasts" aria-live="polite"></div>
+
+  <dialog id="geShortcutsDlg" class="ge-dlg">
+    <div class="ge-dlg-head">
+      <h3>Keyboard shortcuts</h3>
+      <button type="button" class="btn sm ghost" data-act="dlg-close" aria-label="Close">×</button>
+    </div>
+    <div class="ge-sc-list">
+      <div><kbd>Space</kbd><span>Play / Pause video</span></div>
+      <div><kbd>←</kbd> / <kbd>→</kbd><span>Step 1 frame backward / forward</span></div>
+      <div><kbd>M</kbd><span>Drop timeline marker at playhead</span></div>
+      <div><kbd>[</kbd> / <kbd>]</kbd><span>Set selected mask In / Out time</span></div>
+      <div><kbd>Delete</kbd><span>Remove selected mask box</span></div>
+      <div><kbd>?</kbd><span>Open this shortcuts list</span></div>
+      <div><kbd>Esc</kbd><span>Close dialog or deselect</span></div>
+    </div>
+  </dialog>
+
+  <dialog id="geConfirmDlg" class="ge-dlg ge-dlg-sm">
+    <div class="ge-dlg-head">
+      <h3 id="geConfirmTitle">Confirm action</h3>
+      <button type="button" class="btn sm ghost" data-act="confirm-no" aria-label="Close">×</button>
+    </div>
+    <p id="geConfirmBody" class="ge-dlg-body"></p>
+    <div class="ge-dlg-foot">
+      <button type="button" class="btn sm" data-act="confirm-no">Cancel</button>
+      <button type="button" class="btn sm danger" id="geConfirmOk" data-act="confirm-yes">Delete</button>
+    </div>
+  </dialog>
+
+  <script src="/assets/app.js?v=1"></script>
+</body>
+</html>

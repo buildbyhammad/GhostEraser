@@ -2,7 +2,9 @@
 
 Usage in a Google Colab cell:
     !if [ -d /content/GhostEraser/.git ]; then git -C /content/GhostEraser pull --ff-only; else git clone https://github.com/buildbyhammad/GhostEraser.git /content/GhostEraser; fi
-    !python /content/GhostEraser/colab/run_colab.py
+    %run /content/GhostEraser/colab/run_colab.py
+
+(`!python /content/GhostEraser/colab/run_colab.py` also works and provides an `lhr.life` HTTPS link.)
 """
 from __future__ import annotations
 
@@ -102,6 +104,58 @@ def _drain_stream(stream):
         pass
 
 
+def get_colab_proxy_url() -> str:
+    """Return Google Colab's native HTTPS proxy URL when running inside the Colab kernel."""
+    try:
+        from google.colab import output as colab_output  # type: ignore[import-not-found]
+        url = colab_output.eval_js(f"google.colab.kernel.proxyPort({PORT})")
+        return str(url or "").rstrip("/")
+    except Exception:
+        return ""
+
+
+def start_localhost_run() -> tuple[subprocess.Popen, str] | None:
+    """Open a free SSH reverse tunnel via localhost.run (*.lhr.life, no account needed)."""
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return None
+    proc = subprocess.Popen(
+        [
+            ssh_bin, "-T",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ExitOnForwardFailure=yes",
+            "-R", f"80:127.0.0.1:{PORT}",
+            "nokey@localhost.run",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    url = ""
+    deadline = time.time() + 20
+    assert proc.stdout is not None
+    while time.time() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+            continue
+        m = re.search(r"https://[a-z0-9\-]+\.lhr\.life", line)
+        if m:
+            url = m.group(0)
+            break
+    if not url:
+        proc.kill()
+        return None
+    threading.Thread(target=_drain_stream, args=(proc.stdout,), daemon=True, name="lhr-drain").start()
+    return proc, url
+
+
 def start_tunnel(cf_path: str) -> tuple[subprocess.Popen, str]:
     print("\n[+] Opening public HTTPS tunnel to GhostEraser...", flush=True)
     proc = subprocess.Popen(
@@ -170,7 +224,32 @@ def main():
     install_deps()
     print("\n[+] Downloading and verifying AI models...", flush=True)
     run([sys.executable, "-m", "ghosteraser.setup_models"])
-    tunnel_proc, public_url = start_tunnel(cf_path)
+
+    tunnel_procs: list[subprocess.Popen] = []
+    links: list[tuple[str, str]] = []
+
+    colab_url = get_colab_proxy_url()
+    if colab_url:
+        links.append(("Colab Direct HTTPS", colab_url))
+
+    print("\n[+] Opening public HTTPS tunnels to GhostEraser...", flush=True)
+    lhr = start_localhost_run()
+    if lhr is not None:
+        lhr_proc, lhr_url = lhr
+        tunnel_procs.append(lhr_proc)
+        links.append(("Public HTTPS (lhr.life)", lhr_url))
+
+    try:
+        cf_proc, cf_url = start_tunnel(cf_path)
+        tunnel_procs.append(cf_proc)
+        links.append(("Backup HTTPS (trycloudflare)", cf_url))
+    except Exception as e:
+        print(f"  [i] Cloudflare backup tunnel skipped: {e}", flush=True)
+
+    if not links:
+        raise RuntimeError("Could not open any public HTTPS tunnel. Please re-run the cell.")
+
+    public_url = links[0][1]
 
     env = os.environ.copy()
     env.setdefault("GHOSTERASER_HOST", "0.0.0.0")
@@ -198,9 +277,10 @@ def main():
         pass
 
     print("\n" + "=" * 62, flush=True)
-    print("  GHOSTERASER IS READY! CLICK THE LINK BELOW:", flush=True)
-    print(f"  >>>  {public_url}  <<<", flush=True)
-    print("  Tip: If your browser shows NXDOMAIN, wait 5s and refresh (or switch DNS to 1.1.1.1 / 8.8.8.8).", flush=True)
+    print("  GHOSTERASER IS READY! CLICK THE RECOMMENDED LINK BELOW:", flush=True)
+    print(f"  >>>  {links[0][1]}  <<<", flush=True)
+    for label, url in links[1:]:
+        print(f"  - {label}: {url}", flush=True)
     print("=" * 62 + "\n", flush=True)
 
     try:
@@ -208,7 +288,11 @@ def main():
     except KeyboardInterrupt:
         print("\nStopping GhostEraser...", flush=True)
     finally:
-        tunnel_proc.terminate()
+        for tp in tunnel_procs:
+            try:
+                tp.terminate()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ _tasks_lock = threading.Lock()
 _active_threads: dict[str, threading.Thread] = {}
 _cancel_flags: set[str] = set()
 _cuda_preloaded = False
-_nvenc_ok: bool | None = None
+_selected_vcodec: list[str] | None = None
 
 
 def _preload_cuda_dlls():
@@ -90,22 +90,36 @@ def _preload_cuda_dlls():
         pass
 
 
+def _select_vcodec() -> list[str]:
+    """Probe FFmpeg video encoder args once and pick the fastest working H.264 encoder."""
+    global _selected_vcodec
+    if _selected_vcodec is not None:
+        return _selected_vcodec
+    candidates = [
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"],
+        ["-c:v", "h264_nvenc", "-preset", "fast", "-cq", "19", "-pix_fmt", "yuv420p"],
+        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"],
+    ]
+    for args in candidates[:-1]:
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                 *args, "-f", "null", "-"],
+                capture_output=True, timeout=8,
+            )
+            if r.returncode == 0:
+                _selected_vcodec = args
+                return _selected_vcodec
+        except Exception:
+            pass
+    _selected_vcodec = candidates[-1]
+    return _selected_vcodec
+
+
 def _has_nvenc() -> bool:
     """Check once whether FFmpeg + this NVIDIA GPU can encode with h264_nvenc."""
-    global _nvenc_ok
-    if _nvenc_ok is not None:
-        return _nvenc_ok
-    try:
-        r = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error",
-             "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
-             "-c:v", "h264_nvenc", "-f", "null", "-"],
-            capture_output=True, timeout=8,
-        )
-        _nvenc_ok = (r.returncode == 0)
-    except Exception:
-        _nvenc_ok = False
-    return _nvenc_ok
+    return "nvenc" in _select_vcodec()[1]
 
 
 # ================================================================ model management
@@ -645,7 +659,16 @@ def _expand_for_punct_and_emoji(
 def detect_frame_polygons(frame_bgr: np.ndarray, min_conf: float = 0.45) -> list[dict]:
     """Run RapidOCR on a single BGR frame and return overlay-only polygons + text."""
     ocr = _get_ocr()
-    raw = ocr(frame_bgr)
+    h, w = frame_bgr.shape[:2]
+    max_side = 960
+    if max(h, w) > max_side:
+        scale = float(max_side) / float(max(h, w))
+        ocr_img = cv2.resize(frame_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+        inv = 1.0 / scale
+    else:
+        ocr_img = frame_bgr
+        inv = 1.0
+    raw = ocr(ocr_img)
     items = []
     if raw is None:
         return []
@@ -665,11 +688,12 @@ def detect_frame_polygons(frame_bgr: np.ndarray, min_conf: float = 0.45) -> list
     out = []
     if not items:
         return out
-    h, w = frame_bgr.shape[:2]
     for pts, raw_txt, raw_score in items:
         txt, score = str(raw_txt or "").strip(), float(raw_score or 0.0)
         if score < min_conf or not txt:
             continue
+        if inv != 1.0 and pts is not None:
+            pts = [[float(p[0]) * inv, float(p[1]) * inv] for p in pts]
         if not _is_overlay_text(pts, txt, w, h):
             continue
         xs = [p[0] for p in pts]
@@ -1064,15 +1088,32 @@ def _context_crop_rect(box: tuple[int, int, int, int], img_w: int, img_h: int, t
 
 def _feather_blend(orig: np.ndarray, filled: np.ndarray, mask_u8: np.ndarray, feather_px: int = 5) -> np.ndarray:
     """Seamlessly composite `filled` onto `orig` using a soft Gaussian feathered alpha border."""
+    x, y, bw, bh = cv2.boundingRect(mask_u8)
+    if bw == 0 or bh == 0:
+        return orig
+    h, w = mask_u8.shape[:2]
+    margin = feather_px * 3 + 4
+    rx1 = max(0, x - margin)
+    ry1 = max(0, y - margin)
+    rx2 = min(w, x + bw + margin)
+    ry2 = min(h, y + bh + margin)
+
+    sub_m = mask_u8[ry1:ry2, rx1:rx2]
+    sub_o = orig[ry1:ry2, rx1:rx2]
+    sub_f = filled[ry1:ry2, rx1:rx2]
+
     # Ensure full opacity inside the dilated mask, feather smoothly outside
-    alpha = (mask_u8 > 127).astype(np.float32)
+    alpha = (sub_m > 127).astype(np.float32)
     k = max(3, (feather_px * 2) | 1)
     # Slightly expand alpha outward for smooth transition without shrinking the erased core
-    outer = cv2.dilate(mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather_px + 2, feather_px + 2)))
+    outer = cv2.dilate(sub_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather_px + 2, feather_px + 2)))
     soft = cv2.GaussianBlur(outer.astype(np.float32) / 255.0, (k, k), 0)
     alpha = np.maximum(alpha, soft)[..., None]
-    out = orig.astype(np.float32) * (1.0 - alpha) + filled.astype(np.float32) * alpha
-    return np.clip(out, 0, 255).astype(np.uint8)
+
+    out = orig.copy()
+    blended = sub_o.astype(np.float32) * (1.0 - alpha) + sub_f.astype(np.float32) * alpha
+    out[ry1:ry2, rx1:rx2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return out
 
 
 class _TemporalState:
@@ -1313,8 +1354,9 @@ class _TemporalState:
                 fstreak = 0
                 ref_gray, ref_mask = g, m8
 
-        # 3. ONE single TF32 CUDA Tensor Core batch call for the entire 16-frame chunk!
-        filled_batch = _lama_inpaint_batch(batch_patches, batch_masks, max_batch=8)
+        # 3. ONE single TF32 CUDA Tensor Core batch call for the entire chunk!
+        max_b = 16 if propainter_engine._gpu_vram_gb() >= 12.0 else 8
+        filled_batch = _lama_inpaint_batch(batch_patches, batch_masks, max_batch=max_b)
 
         # 4. Composite all frames sequentially with feathered blending + fast optical-flow warp
         outputs: list[np.ndarray] = []
@@ -1593,11 +1635,7 @@ def _run_worker(uid: str, tid: str):
             out_h = h - (h % 2)
 
             # Start FFmpeg pipe: raw BGR frames -> H.264 (NVENC GPU if available, else libx264) + synced audio
-            vcodec = (
-                ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19", "-pix_fmt", "yuv420p"]
-                if _has_nvenc()
-                else ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p"]
-            )
+            vcodec = _select_vcodec()
             audio_in = (
                 ["-ss", f"{trim_s:.6f}", "-t", f"{max(0.1, trim_e - trim_s):.6f}", "-i", str(src)]
                 if is_trimmed
@@ -1666,7 +1704,7 @@ def _run_worker(uid: str, tid: str):
             #   Stage 2 (NVIDIA GPU):      ROI-cropped keyframe ProPainter (or LaMa fallback)
             #   Stage 3 (NVENC / FFmpeg):  async H.264 hardware encode + audio copy
             is_torch_gpu = _lama_meta.get("backend") == "torch_cuda"
-            chunk_size = 32 if use_propainter else (16 if is_torch_gpu else 8)
+            chunk_size = propainter_engine.recommended_chunk_size(out_w, out_h) if use_propainter else (16 if is_torch_gpu else 8)
 
             q_in: queue.Queue = queue.Queue(maxsize=2)
             q_out: queue.Queue = queue.Queue(maxsize=2)

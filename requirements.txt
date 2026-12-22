@@ -11,3 +11,4 @@ onnxruntime>=1.18.0
 yt-dlp>=2024.10.0
 torch>=2.1.0
 torchvision>=0.16.0
+einops>=0.7.0

@@ -12,10 +12,11 @@ def main():
     print("[+] Verifying GhostEraser LaMa model...", flush=True)
     try:
         if textremove.lama_ready():
-            print("  LaMa ready:", textremove.LAMA_PATH, flush=True)
+            p = textremove.LAMA_PT_PATH if textremove._has_torch_cuda() else textremove.LAMA_PATH
+            print("  LaMa ready:", p, flush=True)
         else:
-            textremove.ensure_lama(start=True)
-            print("  LaMa downloaded:", textremove.LAMA_PATH, flush=True)
+            p = textremove.ensure_lama(start=True)
+            print("  LaMa downloaded:", p, flush=True)
     except Exception as e:
         print("  [!] LaMa warning:", e, flush=True)
 

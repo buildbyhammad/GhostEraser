@@ -9,9 +9,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -52,6 +55,15 @@ def _ort_healthy() -> bool:
     return r.returncode == 0
 
 
+def _ort_has_cuda() -> bool:
+    r = subprocess.run(
+        [sys.executable, "-c", "import onnxruntime as o; assert 'CUDAExecutionProvider' in o.get_available_providers()"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return r.returncode == 0
+
+
 def install_deps():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VERSION").is_file() else "0.1.0"
     marker = ROOT / ".colab_deps_ok"
@@ -65,22 +77,35 @@ def install_deps():
         and subprocess.run(["nvidia-smi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     )
     if has_gpu:
-        print("[+] NVIDIA GPU detected! Enabling CUDA ONNX runtime for faster detection & inpainting...", flush=True)
-        run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime", "onnxruntime-gpu"], check=False)
-        run([sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", "onnxruntime-gpu"], check=False)
-        if not _ort_healthy():
-            print("[!] Falling back cleanly to standard onnxruntime...", flush=True)
-            run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime-gpu", "onnxruntime"], check=False)
-            run([sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", "onnxruntime"])
+        if _ort_has_cuda():
+            print("[+] CUDA ONNX runtime already active.", flush=True)
+        else:
+            print("[+] NVIDIA GPU detected! Enabling CUDA ONNX runtime for faster detection & inpainting...", flush=True)
+            run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime", "onnxruntime-gpu"], check=False)
+            run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "onnxruntime-gpu"], check=False)
+            if not _ort_healthy():
+                run([sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", "onnxruntime-gpu"], check=False)
+            if not _ort_healthy():
+                print("[!] Falling back cleanly to standard onnxruntime...", flush=True)
+                run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "onnxruntime-gpu", "onnxruntime"], check=False)
+                run([sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", "onnxruntime"])
     else:
         print("[i] No GPU detected (Tip: Runtime -> Change runtime type -> T4 GPU for faster processing).", flush=True)
     marker.write_text(ver, encoding="utf-8")
 
 
+def _drain_stream(stream):
+    try:
+        for _ in stream:
+            pass
+    except Exception:
+        pass
+
+
 def start_tunnel(cf_path: str) -> tuple[subprocess.Popen, str]:
     print("\n[+] Opening public HTTPS tunnel to GhostEraser...", flush=True)
     proc = subprocess.Popen(
-        [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
+        [cf_path, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{PORT}"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -103,6 +128,33 @@ def start_tunnel(cf_path: str) -> tuple[subprocess.Popen, str]:
     if not url:
         proc.kill()
         raise RuntimeError("Could not get a Cloudflare tunnel URL. Please re-run the cell.")
+
+    # Wait briefly for cloudflared to register its edge connection so the tunnel is live
+    reg_deadline = time.time() + 15
+    while time.time() < reg_deadline:
+        if proc.poll() is not None:
+            raise RuntimeError("Cloudflare tunnel exited unexpectedly. Please re-run the cell.")
+        line = proc.stdout.readline()
+        if not line:
+            time.sleep(0.1)
+            continue
+        if "registered" in line.lower():
+            break
+
+    # Keep draining stdout in the background so cloudflared never stalls on a full pipe buffer
+    threading.Thread(target=_drain_stream, args=(proc.stdout,), daemon=True, name="cf-drain").start()
+
+    # Wait for DNS propagation before displaying the link (prevents early NXDOMAIN caching)
+    host = urllib.parse.urlparse(url).hostname or ""
+    if host:
+        dns_deadline = time.time() + 15
+        while time.time() < dns_deadline:
+            try:
+                socket.getaddrinfo(host, 443)
+                break
+            except OSError:
+                time.sleep(0.5)
+
     return proc, url
 
 
@@ -123,11 +175,32 @@ def main():
     env = os.environ.copy()
     env.setdefault("GHOSTERASER_HOST", "0.0.0.0")
     env.setdefault("GHOSTERASER_PORT", str(PORT))
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     env["GHOSTERASER_PUBLIC_URL"] = public_url
+
+    try:
+        sys.path.insert(0, str(ROOT))
+        import torch
+        from ghosteraser import propainter_engine, textremove
+
+        if torch.cuda.is_available():
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb = propainter_engine._gpu_vram_gb()
+            pp_ok = propainter_engine.available()
+            nvenc_ok = textremove._has_nvenc()
+            print(
+                f"[+] GPU Engine: {gpu_name} ({vram_gb:.1f} GB VRAM) | "
+                f"ProPainter FP16: {'ON' if pp_ok else 'OFF'} | "
+                f"NVENC: {'ON' if nvenc_ok else 'OFF (libx264 veryfast)'}",
+                flush=True,
+            )
+    except Exception:
+        pass
 
     print("\n" + "=" * 62, flush=True)
     print("  GHOSTERASER IS READY! CLICK THE LINK BELOW:", flush=True)
     print(f"  >>>  {public_url}  <<<", flush=True)
+    print("  Tip: If your browser shows NXDOMAIN, wait 5s and refresh (or switch DNS to 1.1.1.1 / 8.8.8.8).", flush=True)
     print("=" * 62 + "\n", flush=True)
 
     try:

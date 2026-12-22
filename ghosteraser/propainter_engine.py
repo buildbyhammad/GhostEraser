@@ -20,9 +20,33 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import scipy.ndimage
 
 from . import config
+
+_FLOW_MASK_KERNEL = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+_vram_gb_cache: float | None = None
+
+
+def _gpu_vram_gb() -> float:
+    """Return total CUDA device 0 memory in GiB (cached; 0.0 when unavailable)."""
+    global _vram_gb_cache
+    if _vram_gb_cache is not None:
+        return _vram_gb_cache
+    try:
+        import torch
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            _vram_gb_cache = float(props.total_memory) / float(1024 ** 3)
+        else:
+            _vram_gb_cache = 0.0
+    except Exception:
+        _vram_gb_cache = 0.0
+    return _vram_gb_cache
+
+
+def recommended_chunk_size(width: int, height: int) -> int:
+    """Choose temporal chunk size tuned for available GPU VRAM (64 frames on T4 16GB)."""
+    return 64 if _gpu_vram_gb() >= 12.0 and max(width, height) <= 1920 else 32
 
 PROPAINTER_ROOT = Path(__file__).resolve().parent / "propainter"
 WEIGHTS_DIR = config.MODELS_DIR / "propainter"
@@ -168,13 +192,30 @@ def _get_ref_index(mid_neighbor_id: int, neighbor_ids: list[int], length: int, r
 
 def _feather_composite(orig_bgr: np.ndarray, pred_bgr: np.ndarray, mask_u8: np.ndarray, feather_px: int = 4) -> np.ndarray:
     """Composite ONLY the masked pixels from ProPainter back onto the untouched original frame."""
-    alpha = (mask_u8 > 127).astype(np.float32)
+    x, y, bw, bh = cv2.boundingRect(mask_u8)
+    if bw == 0 or bh == 0:
+        return orig_bgr
+    h, w = mask_u8.shape[:2]
+    margin = feather_px * 3 + 4
+    rx1 = max(0, x - margin)
+    ry1 = max(0, y - margin)
+    rx2 = min(w, x + bw + margin)
+    ry2 = min(h, y + bh + margin)
+
+    sub_m = mask_u8[ry1:ry2, rx1:rx2]
+    sub_o = orig_bgr[ry1:ry2, rx1:rx2]
+    sub_p = pred_bgr[ry1:ry2, rx1:rx2]
+
+    alpha = (sub_m > 127).astype(np.float32)
     k = max(3, (feather_px * 2) | 1)
-    outer = cv2.dilate(mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather_px + 2, feather_px + 2)))
+    outer = cv2.dilate(sub_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (feather_px + 2, feather_px + 2)))
     soft = cv2.GaussianBlur(outer.astype(np.float32) / 255.0, (k, k), 0)
     alpha = np.maximum(alpha, soft)[..., None]
-    out = orig_bgr.astype(np.float32) * (1.0 - alpha) + pred_bgr.astype(np.float32) * alpha
-    return np.clip(out, 0, 255).astype(np.uint8)
+
+    out = orig_bgr.copy()
+    blended = sub_o.astype(np.float32) * (1.0 - alpha) + sub_p.astype(np.float32) * alpha
+    out[ry1:ry2, rx1:rx2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return out
 
 
 def _adaptive_dilate(raw_mask: np.ndarray, dilate_px: int) -> np.ndarray:
@@ -286,15 +327,15 @@ def _run_propainter_core(
             m_s = m_nat
         m_bin = (m_s > 127).astype(np.uint8)
         # Wide flow mask (4 iterations) so RAFT never pulls zero-motion vectors from static text edges
-        fm = scipy.ndimage.binary_dilation(m_bin, iterations=4).astype(np.uint8)
+        fm = cv2.dilate(m_bin, _FLOW_MASK_KERNEL, iterations=4)
         proc_rgb.append(rgb)
         proc_masks.append(m_bin)
         flow_masks.append(fm)
 
     frames_np = np.stack(proc_rgb, axis=0)
-    frames_t = torch.from_numpy(frames_np).permute(0, 3, 1, 2).unsqueeze(0).float().div_(127.5).sub_(1.0).to(device)
-    masks_t = torch.from_numpy(np.stack(proc_masks, axis=0)).unsqueeze(1).unsqueeze(0).float().to(device)
-    fmasks_t = torch.from_numpy(np.stack(flow_masks, axis=0)).unsqueeze(1).unsqueeze(0).float().to(device)
+    frames_t = torch.from_numpy(frames_np).to(device, non_blocking=True).permute(0, 3, 1, 2).unsqueeze(0).float().mul_(1.0 / 127.5).sub_(1.0)
+    masks_t = torch.from_numpy(np.stack(proc_masks, axis=0)).to(device, non_blocking=True).unsqueeze(1).unsqueeze(0).float()
+    fmasks_t = torch.from_numpy(np.stack(flow_masks, axis=0)).to(device, non_blocking=True).unsqueeze(1).unsqueeze(0).float()
 
     with torch.inference_mode():
         if n == 1:
@@ -305,7 +346,8 @@ def _run_propainter_core(
         else:
             t_len = n
 
-        short_len = 32 if max(pw, ph) <= 512 else 16
+        vram_gb = _gpu_vram_gb()
+        short_len = 64 if (vram_gb >= 12.0 and max(pw, ph) <= 512) else (32 if max(pw, ph) <= 512 else 16)
         with torch.amp.autocast("cuda", dtype=torch.float16):
             if t_len > short_len:
                 ff_list, fb_list = [], []
@@ -336,7 +378,8 @@ def _run_propainter_core(
         updated_masks = updated_local_masks.view(b, t, 1, ph, pw)
         del masked_frames, prop_imgs, updated_local_masks
 
-        comp_rgb = [None] * t_len
+        comp_acc = torch.empty((t_len, 3, ph, pw), device=device, dtype=torch.float32)
+        comp_seen = [False] * t_len
         neighbor_stride = max(1, neighbor_length // 2)
         for f in range(0, t_len, neighbor_stride):
             neighbor_ids = [i for i in range(max(0, f - neighbor_stride), min(t_len, f + neighbor_stride + 1))]
@@ -350,22 +393,23 @@ def _run_propainter_core(
             l_t = len(neighbor_ids)
 
             pred_img = model(sel_imgs, sel_flows, sel_masks, sel_umasks, l_t)
-            pred_img = pred_img.view(-1, 3, ph, pw).float()
-            pred_img = ((pred_img + 1.0) * 127.5).clamp_(0, 255).byte().permute(0, 2, 3, 1).cpu().numpy()
+            pred_img = ((pred_img.view(-1, 3, ph, pw).float() + 1.0) * 127.5).clamp_(0, 255)
 
             for i, idx in enumerate(neighbor_ids):
-                if comp_rgb[idx] is None:
-                    comp_rgb[idx] = pred_img[i].astype(np.float32)
+                if not comp_seen[idx]:
+                    comp_acc[idx] = pred_img[i]
+                    comp_seen[idx] = True
                 else:
-                    comp_rgb[idx] = comp_rgb[idx] * 0.5 + pred_img[i].astype(np.float32) * 0.5
+                    comp_acc[idx].mul_(0.5).add_(pred_img[i], alpha=0.5)
 
-        del frames_h, masks_h, pred_flows_bi, updated_frames, updated_masks
+        comp_np = comp_acc[:n].clamp_(0, 255).byte().permute(0, 2, 3, 1).cpu().numpy()
+        del comp_acc, frames_h, masks_h, pred_flows_bi, updated_frames, updated_masks
 
     out_rois: list[np.ndarray] = []
     for i in range(n):
-        pred_bgr = cv2.cvtColor(np.clip(comp_rgb[i], 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        pred_bgr = cv2.cvtColor(comp_np[i], cv2.COLOR_RGB2BGR)
         if (pw, ph) != (orig_w, orig_h):
-            pred_bgr = cv2.resize(pred_bgr, (orig_w, orig_h), interpolation=cv2.INTER_LANCZOS4)
+            pred_bgr = cv2.resize(pred_bgr, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
         out_rois.append(pred_bgr)
     return out_rois
 
@@ -465,14 +509,34 @@ def inpaint_clip(
     # Process only the active span (+1 neighbor frame on each side for clean flow), leaving empty frames untouched
     lo = max(0, active_indices[0] - 1)
     hi = min(n, active_indices[-1] + 2)
-    clean_span = _run_propainter_core(
-        frames_bgr[lo:hi],
-        native_masks[lo:hi],
-        neighbor_length=neighbor_length,
-        ref_stride=ref_stride,
-        raft_iters=raft_iters,
-        max_long_side=max_long_side,
-    )
+    try:
+        clean_span = _run_propainter_core(
+            frames_bgr[lo:hi],
+            native_masks[lo:hi],
+            neighbor_length=neighbor_length,
+            ref_stride=ref_stride,
+            raft_iters=raft_iters,
+            max_long_side=max_long_side,
+        )
+    except RuntimeError as e:
+        if "out of memory" not in str(e).lower():
+            raise
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        fallback_side = max(320, int(max_long_side * 0.75))
+        fallback_neighbors = max(4, neighbor_length - 2)
+        print(f"  [!] ProPainter CUDA OOM; retrying with max_long_side={fallback_side}, neighbor_length={fallback_neighbors}...", flush=True)
+        clean_span = _run_propainter_core(
+            frames_bgr[lo:hi],
+            native_masks[lo:hi],
+            neighbor_length=fallback_neighbors,
+            ref_stride=ref_stride,
+            raft_iters=raft_iters,
+            max_long_side=fallback_side,
+        )
 
     outputs = list(frames_bgr)
 

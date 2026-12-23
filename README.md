@@ -1,5 +1,7 @@
 # GhostEraser
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/buildbyhammad/GhostEraser/blob/main/colab/GhostEraser_Colab.ipynb)
+
 Standalone AI video text, subtitle, and watermark remover paired with a multi-platform video downloader.
 
 ## What is included
@@ -19,16 +21,18 @@ Open `http://127.0.0.1:8766`.
 
 Requirements: Python 3.10+ and `ffmpeg` in your `PATH`.
 
-## Run on Google Colab (1-Cell GPU)
+## Run on Google Colab (1-Click T4 GPU)
 
-Open `colab/GhostEraser_Colab.ipynb` in Colab (select **Runtime -> Change runtime type -> T4 GPU**), or run this single cell:
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/buildbyhammad/GhostEraser/blob/main/colab/GhostEraser_Colab.ipynb)
+
+Click **Open in Colab** above (it automatically selects a **T4 GPU** runtime), or paste this single cell into any Colab notebook:
 
 ```python
 !if [ -d /content/GhostEraser/.git ]; then git -C /content/GhostEraser pull --ff-only; else git clone https://github.com/buildbyhammad/GhostEraser.git /content/GhostEraser; fi
-!python /content/GhostEraser/colab/run_colab.py
+%run /content/GhostEraser/colab/run_colab.py
 ```
 
-Click the generated `https://....trycloudflare.com` URL when it prints.
+Click the recommended HTTPS link (`colab.googleusercontent.com` or `lhr.life`) when it prints.
 
 ## Run tests
 

@@ -157,6 +157,7 @@ def _default_platform_cfg() -> dict[str, Any]:
         "browser": "edge",
         "api_url": "",
         "api_key": "",
+        "proxy_url": "",
         "updated_at": 0,
     }
 
@@ -244,6 +245,7 @@ def get_settings() -> list[dict[str, Any]]:
                 "api_url": cfg.get("api_url") or "",
                 "api_key_set": bool((cfg.get("api_key") or "").strip()),
                 "api_key_masked": _mask_key(cfg.get("api_key") or ""),
+                "proxy_url": cfg.get("proxy_url") or "",
                 "updated_at": int(cfg.get("updated_at") or 0),
                 "configured": configured,
                 **cinfo,
@@ -273,6 +275,11 @@ def update_platform(pid: str, payload: dict[str, Any]) -> dict[str, Any]:
             if u and not u.lower().startswith(("http://", "https://")):
                 raise ValueError("API URL must start with http:// or https://")
             row["api_url"] = u
+        if "proxy_url" in payload:
+            pu = str(payload["proxy_url"] or "").strip()
+            if pu and not pu.lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
+                raise ValueError("Proxy URL must start with http://, https://, socks5://, or socks5h://")
+            row["proxy_url"] = pu
         if "api_key" in payload:
             k = str(payload["api_key"] or "")
             # Empty string clears the key only when explicit clear_api_key flag is set or non-masked value sent
@@ -424,27 +431,91 @@ def _auth_args(pid: str) -> list[str]:
     return []
 
 
-def _try_api_download(did: str, url: str, pid: str, quality: str, out_dir: Path) -> Path | None:
+_curl_cffi_avail: bool | None = None
+
+
+def _has_curl_cffi() -> bool:
+    """True if curl_cffi is installed so yt-dlp can use Chrome TLS impersonation."""
+    global _curl_cffi_avail
+    if _curl_cffi_avail is not None:
+        return _curl_cffi_avail
+    try:
+        import curl_cffi  # noqa: F401
+        _curl_cffi_avail = True
+    except Exception:
+        _curl_cffi_avail = False
+    return _curl_cffi_avail
+
+
+def _proxy_args(pid: str) -> list[str]:
     raw = _read_raw_settings()
     cfg = raw.get(pid) or {}
-    if cfg.get("mode") != "api" or not (cfg.get("api_url") or "").strip():
-        return None
-    api_url = cfg["api_url"].strip()
-    api_key = (cfg.get("api_key") or "").strip()
-    headers = {"Content-Type": "application/json", "User-Agent": "GhostEraser/0.1"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    payload = json.dumps({"url": url, "platform": pid, "quality": quality}).encode("utf-8")
-    req = urllib.request.Request(api_url, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        body = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    dl_url = body.get("video_url") or body.get("download_url") or body.get("url") or ""
-    if not dl_url or not str(dl_url).startswith(("http://", "https://")):
-        raise RuntimeError(body.get("error") or "Extractor API did not return a media URL.")
+    pu = (cfg.get("proxy_url") or "").strip() or os.environ.get("GHOSTERASER_PROXY", "").strip()
+    if pu:
+        return ["--proxy", pu]
+    return []
+
+
+def _extract_media_url_from_json(body: dict[str, Any], quality: str = "best") -> tuple[str, str]:
+    """Extract (media_url, title) from Generic, TikWM, Cobalt, or RapidAPI JSON responses."""
     title = str(body.get("title") or "").strip()
-    if title:
-        _update_item(did, title=title[:140])
-    out_file = out_dir / "media.mp4"
+
+    # 1. Generic Extractor API: {video_url|download_url|url}
+    for k in ("video_url", "download_url", "url"):
+        val = body.get(k)
+        if isinstance(val, str) and val.startswith(("http://", "https://")):
+            return val, title
+
+    # 2. Cobalt picker: {status: "picker", picker: [{type: "video", url: "..."}]}
+    picker = body.get("picker")
+    if isinstance(picker, list):
+        for it in picker:
+            if isinstance(it, dict) and str(it.get("url") or "").startswith(("http://", "https://")):
+                if it.get("type") in ("video", None, ""):
+                    return str(it["url"]), title
+
+    # 3. TikWM: {code: 0, data: {hdplay, play, music, title}}
+    data = body.get("data")
+    if isinstance(data, dict):
+        if not title:
+            title = str(data.get("title") or "").strip()
+        if quality == "audio":
+            keys = ("music", "play", "hdplay")
+        else:
+            keys = ("hdplay", "play", "wmplay")
+        for k in keys:
+            val = data.get(k)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                return val, title
+
+    # 4. RapidAPI Social Download All-In-One: {medias: [{url, quality, extension, type}]}
+    medias = body.get("medias")
+    if isinstance(medias, list) and medias:
+        want_audio = quality == "audio"
+        best_url = ""
+        for m in medias:
+            if not isinstance(m, dict):
+                continue
+            u = str(m.get("url") or "")
+            if not u.startswith(("http://", "https://")):
+                continue
+            mtype = str(m.get("type") or "").lower()
+            ext = str(m.get("extension") or "").lower()
+            if want_audio and (mtype == "audio" or ext in ("mp3", "m4a", "opus")):
+                return u, title
+            if not want_audio and (mtype == "video" or ext == "mp4" or not best_url):
+                best_url = u
+                if "hd" in str(m.get("quality") or "").lower() or "1080" in str(m.get("quality") or ""):
+                    return u, title
+        if best_url:
+            return best_url, title
+
+    return "", title
+
+
+def _download_direct_url(did: str, dl_url: str, out_dir: Path, is_audio: bool = False) -> Path:
+    ext = ".mp3" if is_audio else ".mp4"
+    out_file = out_dir / f"media{ext}"
     dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(dl_req, timeout=180) as r, out_file.open("wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
@@ -460,6 +531,75 @@ def _try_api_download(did: str, url: str, pid: str, quality: str, out_dir: Path)
             if total > 0:
                 _update_item(did, percent=min(98, round(got * 100.0 / total, 1)))
     return out_file
+
+
+def _try_tikwm_download(did: str, url: str, quality: str, out_dir: Path) -> Path | None:
+    """Free zero-key TikWM API fallback for watermark-free TikTok downloads."""
+    from urllib.parse import quote
+    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    if not isinstance(body, dict):
+        return None
+    dl_url, title = _extract_media_url_from_json(body, quality=quality)
+    if not dl_url:
+        return None
+    if title:
+        _update_item(did, title=title[:140])
+    return _download_direct_url(did, dl_url, out_dir, is_audio=(quality == "audio"))
+
+
+def _try_free_fallback_download(did: str, url: str, pid: str, quality: str, out_dir: Path) -> Path | None:
+    """Automatic zero-key free API fallback when yt-dlp fails."""
+    if pid == "tiktok":
+        try:
+            return _try_tikwm_download(did, url, quality, out_dir)
+        except Exception:
+            return None
+    return None
+
+
+def _try_api_download(did: str, url: str, pid: str, quality: str, out_dir: Path) -> Path | None:
+    raw = _read_raw_settings()
+    cfg = raw.get(pid) or {}
+    if cfg.get("mode") != "api" or not (cfg.get("api_url") or "").strip():
+        return None
+    api_url = cfg["api_url"].strip()
+    api_key = (cfg.get("api_key") or "").strip()
+    host = (urlparse(api_url).hostname or "").lower()
+
+    if "tikwm.com" in host:
+        res = _try_tikwm_download(did, url, quality, out_dir)
+        if not res:
+            raise RuntimeError("TikWM did not return a downloadable media URL.")
+        return res
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "GhostEraser/0.1",
+    }
+    if host.endswith(".p.rapidapi.com"):
+        if api_key:
+            headers["x-rapidapi-key"] = api_key
+        headers["x-rapidapi-host"] = host
+        payload = json.dumps({"url": url}).encode("utf-8")
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        payload = json.dumps({"url": url, "platform": pid, "quality": quality}).encode("utf-8")
+    else:
+        payload = json.dumps({"url": url, "platform": pid, "quality": quality}).encode("utf-8")
+
+    req = urllib.request.Request(api_url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    dl_url, title = _extract_media_url_from_json(body, quality=quality)
+    if not dl_url or not str(dl_url).startswith(("http://", "https://")):
+        raise RuntimeError(body.get("error") or body.get("msg") or "Extractor API did not return a media URL.")
+    if title:
+        _update_item(did, title=title[:140])
+    return _download_direct_url(did, dl_url, out_dir, is_audio=(quality == "audio"))
 
 
 def _friendly_error(stderr: str, pid: str) -> str:
@@ -513,6 +653,8 @@ def _run_download(did: str, url: str, pid: str, quality: str):
                 "before_dl:TITLE|%(title)s|%(duration)s",
                 *_format_arg(quality),
                 *_auth_args(pid),
+                *_proxy_args(pid),
+                *(["--impersonate", "chrome"] if _has_curl_cffi() else []),
                 "-o",
                 out_tmpl,
                 url,
@@ -605,7 +747,11 @@ def _run_download(did: str, url: str, pid: str, quality: str):
                     final_file = candidates[0]
 
             if rc != 0 or not final_file or not final_file.is_file():
-                raise RuntimeError(_friendly_error(stderr_out, pid))
+                fb_file = _try_free_fallback_download(did, url, pid, quality, out_dir)
+                if fb_file and fb_file.is_file():
+                    final_file = fb_file
+                else:
+                    raise RuntimeError(_friendly_error(stderr_out, pid))
 
         # Finalize metadata + thumbnail
         _update_item(did, status="processing", percent=99.0, speed="", eta="")
